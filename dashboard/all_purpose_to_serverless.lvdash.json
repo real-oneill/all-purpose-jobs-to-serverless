@@ -1,0 +1,1293 @@
+{
+  "datasets": [
+    {
+      "name": "ds_clusters",
+      "displayName": "Cluster cost & idle",
+      "queryLines": [
+        "-- =====================================================================================",
+        "-- Q1 \u2014 CLUSTER COST + IDLE",
+        "-- The headline query: what each always-on all-purpose cluster costs, and how much of",
+        "-- that spend is idle (cluster up, nothing running). Idle is the serverless savings.",
+        "--",
+        "-- Sources (all customer-owned): system.billing.usage, system.billing.list_prices,",
+        "--                               system.compute.clusters, system.lakeflow.job_task_run_timeline",
+        "--",
+        "-- SET :workspace_id BEFORE RUNNING. system.billing.usage is ACCOUNT-WIDE, while",
+        "-- system.compute.clusters is populated per-workspace \u2014 you MUST join on workspace_id",
+        "-- as well as cluster_id or cluster config columns come back NULL.",
+        "-- =====================================================================================",
+        "",
+        "WITH billed AS (",
+        "  SELECT",
+        "    u.workspace_id,",
+        "    u.usage_metadata.cluster_id                 AS cluster_id,",
+        "    SUM(u.usage_quantity)                       AS billed_dbus,",
+        "    SUM(u.usage_quantity * p.pricing.default)   AS billed_list_dollars",
+        "  FROM system.billing.usage u",
+        "  LEFT JOIN system.billing.list_prices p",
+        "         ON u.sku_name = p.sku_name",
+        "        AND u.cloud    = p.cloud",
+        "        AND u.usage_start_time >= p.price_start_time",
+        "        AND (u.usage_end_time <= p.price_end_time OR p.price_end_time IS NULL)",
+        "  WHERE u.billing_origin_product = 'ALL_PURPOSE'",
+        "    AND u.usage_unit = 'DBU'",
+        "    AND u.usage_date >= current_date() - INTERVAL 28 DAYS",
+        "    AND u.workspace_id = :workspace_id",
+        "    AND u.usage_metadata.cluster_id IS NOT NULL",
+        "  GROUP BY ALL",
+        "),",
+        "",
+        "-- latest known config per cluster (clusters table is change-tracked)",
+        "cfg AS (",
+        "  SELECT * FROM (",
+        "    SELECT c.*,",
+        "           row_number() OVER (PARTITION BY c.workspace_id, c.cluster_id",
+        "                              ORDER BY c.change_time DESC) AS rn",
+        "    FROM system.compute.clusters c",
+        "    WHERE c.workspace_id = :workspace_id",
+        "  ) WHERE rn = 1",
+        "),",
+        "",
+        "-- actual task execution time landing on each cluster",
+        "active AS (",
+        "  SELECT",
+        "    t.workspace_id,",
+        "    explode(t.compute_ids)                      AS cluster_id,",
+        "    COUNT(DISTINCT t.job_run_id)                AS task_runs,",
+        "    SUM(t.execution_duration_seconds)/3600.0    AS active_hours",
+        "  FROM system.lakeflow.job_task_run_timeline t",
+        "  WHERE t.period_start_time >= current_date() - INTERVAL 28 DAYS",
+        "    AND t.workspace_id = :workspace_id",
+        "  GROUP BY ALL",
+        ")",
+        "",
+        "SELECT",
+        "  b.cluster_id,",
+        "  cfg.cluster_name,",
+        "  cfg.dbr_version,",
+        "  CASE",
+        "    WHEN try_cast(split(cfg.dbr_version,'[.]')[0] AS INT) IS NULL THEN 'UNKNOWN'",
+        "    WHEN try_cast(split(cfg.dbr_version,'[.]')[0] AS INT) <= 11   THEN 'LEGACY'",
+        "    WHEN try_cast(split(cfg.dbr_version,'[.]')[0] AS INT) <= 13   THEN 'OLD'",
+        "    ELSE 'CURRENT'",
+        "  END                                            AS runtime_generation,",
+        "  cfg.worker_node_type,",
+        "  cfg.driver_node_type,",
+        "  cfg.data_security_mode,                        -- NONE / LEGACY_* => not UC-ready",
+        "  cfg.auto_termination_minutes,                  -- 0 or high => always-on",
+        "  cfg.min_autoscale_workers,",
+        "  cfg.max_autoscale_workers,",
+        "  size(cfg.init_scripts)                         AS n_init_scripts,   -- serverless blocker",
+        "  ROUND(b.billed_dbus, 1)                        AS billed_dbus,",
+        "  ROUND(b.billed_list_dollars, 2)                AS billed_list_dollars,",
+        "  a.task_runs,",
+        "  ROUND(a.active_hours, 2)                       AS active_task_hours,",
+        "  -- IDLE SIGNAL: DBUs are billed continuously while the cluster is up. Low active",
+        "  -- hours against high billed DBUs => idle-heavy => strongest serverless candidate.",
+        "  ROUND(try_divide(b.billed_dbus, NULLIF(a.active_hours,0)), 1) AS dbus_per_active_hour",
+        "FROM billed b",
+        "LEFT JOIN cfg    ON b.cluster_id = cfg.cluster_id AND b.workspace_id = cfg.workspace_id",
+        "LEFT JOIN active a ON b.cluster_id = a.cluster_id  AND b.workspace_id = a.workspace_id",
+        "ORDER BY billed_dbus DESC;",
+        ""
+      ],
+      "parameters": [
+        {
+          "displayName": "workspace_id",
+          "keyword": "workspace_id",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "0"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_workloads",
+      "displayName": "Workload inventory",
+      "queryLines": [
+        "-- =====================================================================================",
+        "-- Q2 \u2014 WORKLOAD INVENTORY (notebooks & jobs running on all-purpose clusters)",
+        "-- Aggregated by task + whether ADF/API-triggered + cluster, with runs and duration.",
+        "--",
+        "-- ADF DETECTION: Azure Data Factory submits work through the Jobs REST API as",
+        "-- one-time submit runs, so it appears as:",
+        "--        trigger_type = 'ONETIME' AND run_type = 'SUBMIT_RUN'",
+        "-- ADF also mints a NEW ephemeral job_id per submission, so distinct_job_ids will be",
+        "-- nearly equal to run count for ADF traffic (a useful fingerprint \u2014 see Q4).",
+        "--",
+        "-- NOTE ON COST: per-notebook cost is NOT available for all-purpose clusters \u2014",
+        "-- system.billing.usage.usage_metadata.notebook_id/job_id is NULL on ALL_PURPOSE SKUs",
+        "-- because billing attributes to the CLUSTER. Rank workloads by duration/exec hours",
+        "-- here, and get cost at the cluster level from Q1.",
+        "-- =====================================================================================",
+        "",
+        "WITH ap_clusters AS (   -- restrict to all-purpose clusters in this workspace",
+        "  SELECT DISTINCT usage_metadata.cluster_id AS cluster_id",
+        "  FROM system.billing.usage",
+        "  WHERE billing_origin_product = 'ALL_PURPOSE'",
+        "    AND usage_date >= current_date() - INTERVAL 28 DAYS",
+        "    AND workspace_id = :workspace_id",
+        "    AND usage_metadata.cluster_id IS NOT NULL",
+        "),",
+        "",
+        "runs AS (",
+        "  SELECT",
+        "    r.job_id,",
+        "    r.run_id,",
+        "    r.run_name,",
+        "    CASE WHEN r.trigger_type = 'ONETIME' AND r.run_type = 'SUBMIT_RUN'",
+        "         THEN true ELSE false END                AS adf_or_api_triggered,",
+        "    r.trigger_type,",
+        "    r.run_type,",
+        "    r.result_state,",
+        "    MAX(r.run_duration_seconds)                  AS run_duration_s",
+        "  FROM system.lakeflow.job_run_timeline r",
+        "  WHERE r.period_start_time >= current_date() - INTERVAL 28 DAYS",
+        "    AND r.workspace_id = :workspace_id",
+        "  GROUP BY ALL",
+        "),",
+        "",
+        "tasks AS (",
+        "  SELECT",
+        "    t.job_run_id,",
+        "    t.task_key,",
+        "    explode(t.compute_ids)                       AS cluster_id,",
+        "    SUM(t.execution_duration_seconds)            AS task_exec_s",
+        "  FROM system.lakeflow.job_task_run_timeline t",
+        "  WHERE t.period_start_time >= current_date() - INTERVAL 28 DAYS",
+        "    AND t.workspace_id = :workspace_id",
+        "  GROUP BY ALL",
+        ")",
+        "",
+        "SELECT",
+        "  -- task_key is NULL for ADF single-task submit runs; run_name usually holds the",
+        "  -- notebook path, which is the practical workload label in that case.",
+        "  COALESCE(tk.task_key, 'submit_run')            AS task_key,",
+        "  any_value(rn.run_name)                         AS sample_run_name,",
+        "  rn.adf_or_api_triggered,",
+        "  tk.cluster_id,",
+        "  COUNT(DISTINCT rn.run_id)                      AS total_runs,",
+        "  COUNT(DISTINCT rn.job_id)                      AS distinct_job_ids,",
+        "  ROUND(AVG(rn.run_duration_s), 1)               AS avg_run_duration_s,",
+        "  ROUND(SUM(rn.run_duration_s)/3600.0, 2)        AS total_run_hours,",
+        "  ROUND(SUM(tk.task_exec_s)/3600.0, 2)           AS total_exec_hours,",
+        "  SUM(CASE WHEN rn.result_state = 'SUCCEEDED' THEN 1 ELSE 0 END) AS succeeded,",
+        "  SUM(CASE WHEN rn.result_state <> 'SUCCEEDED' THEN 1 ELSE 0 END) AS not_succeeded",
+        "FROM runs rn",
+        "JOIN tasks tk       ON rn.run_id = tk.job_run_id",
+        "JOIN ap_clusters ap ON tk.cluster_id = ap.cluster_id      -- all-purpose only",
+        "GROUP BY tk.task_key, rn.adf_or_api_triggered, tk.cluster_id",
+        "ORDER BY total_exec_hours DESC;",
+        ""
+      ],
+      "parameters": [
+        {
+          "displayName": "workspace_id",
+          "keyword": "workspace_id",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "0"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_trigger",
+      "displayName": "Trigger mix",
+      "queryLines": [
+        "-- =====================================================================================",
+        "-- Q3 \u2014 TRIGGER MIX",
+        "-- How much of the job workload is ADF/API-submitted vs scheduled (CRON) vs UI/manual.",
+        "-- ADF-heavy, non-interactive work is the cleanest serverless-jobs migration candidate.",
+        "--",
+        "-- Interpretation:",
+        "--   ONETIME + SUBMIT_RUN   -> external/API submissions (ADF, Airflow, custom REST)",
+        "--                             ADF fingerprint: distinct_job_ids \u2248 runs (new job per run)",
+        "--   CRON     + JOB_RUN     -> Databricks-scheduled jobs (easy serverless move)",
+        "--   CONTINUOUS/PERIODIC    -> streaming / continuous jobs (evaluate separately)",
+        "--   ONETIME  + JOB_RUN     -> manual \"Run now\" of a defined job",
+        "-- =====================================================================================",
+        "",
+        "SELECT",
+        "  trigger_type,",
+        "  run_type,",
+        "  COUNT(DISTINCT run_id)                        AS runs,",
+        "  COUNT(DISTINCT job_id)                        AS distinct_job_ids,",
+        "  ROUND(try_divide(COUNT(DISTINCT job_id), COUNT(DISTINCT run_id)), 3)",
+        "                                                AS job_per_run_ratio,  -- ~1.0 => ephemeral (ADF)",
+        "  ROUND(SUM(run_duration_seconds)/3600.0, 1)    AS total_run_hours,",
+        "  ROUND(AVG(run_duration_seconds), 1)           AS avg_run_duration_s",
+        "FROM system.lakeflow.job_run_timeline",
+        "WHERE period_start_time >= current_date() - INTERVAL 28 DAYS",
+        "  AND workspace_id = :workspace_id",
+        "GROUP BY ALL",
+        "ORDER BY runs DESC;",
+        ""
+      ],
+      "parameters": [
+        {
+          "displayName": "workspace_id",
+          "keyword": "workspace_id",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "0"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_blockers",
+      "displayName": "Serverless blockers",
+      "queryLines": [
+        "-- =====================================================================================",
+        "-- Q4 \u2014 SERVERLESS BLOCKERS / MIGRATION READINESS per all-purpose cluster",
+        "-- Flags the things that require rework before a workload can run on serverless jobs.",
+        "--",
+        "-- Blocker reference:",
+        "--   init scripts        -> cluster-scoped init scripts aren't supported the same way",
+        "--   GPU / ML runtime    -> not available on serverless jobs",
+        "--   not UC-ready        -> NONE / LEGACY_* security modes need UC enablement first",
+        "--   instance pools      -> pool-based provisioning is a classic-compute concept",
+        "--   custom Spark confs  -> many classic-only confs are unsupported on serverless",
+        "-- =====================================================================================",
+        "",
+        "WITH cfg AS (",
+        "  SELECT * FROM (",
+        "    SELECT c.*,",
+        "           row_number() OVER (PARTITION BY c.workspace_id, c.cluster_id",
+        "                              ORDER BY c.change_time DESC) AS rn",
+        "    FROM system.compute.clusters c",
+        "    WHERE c.workspace_id = :workspace_id",
+        "  ) WHERE rn = 1",
+        "),",
+        "",
+        "ap AS (",
+        "  SELECT",
+        "    workspace_id,",
+        "    usage_metadata.cluster_id AS cluster_id,",
+        "    SUM(usage_quantity)       AS billed_dbus",
+        "  FROM system.billing.usage",
+        "  WHERE billing_origin_product = 'ALL_PURPOSE'",
+        "    AND usage_unit = 'DBU'",
+        "    AND usage_date >= current_date() - INTERVAL 28 DAYS",
+        "    AND workspace_id = :workspace_id",
+        "    AND usage_metadata.cluster_id IS NOT NULL",
+        "  GROUP BY ALL",
+        ")",
+        "",
+        "SELECT",
+        "  ap.cluster_id,",
+        "  cfg.cluster_name,",
+        "  cfg.dbr_version,",
+        "  cfg.worker_node_type,",
+        "  ROUND(ap.billed_dbus, 1)                       AS billed_dbus,",
+        "",
+        "  -- blocker / effort flags",
+        "  COALESCE(size(cfg.init_scripts), 0) > 0        AS has_init_scripts,",
+        "  lower(cfg.dbr_version) LIKE '%gpu%'            AS gpu_runtime,",
+        "  lower(cfg.dbr_version) LIKE '%ml%'             AS ml_runtime,",
+        "  lower(cfg.dbr_version) LIKE '%photon%'         AS photon_enabled,",
+        "  cfg.data_security_mode IN ('NONE','LEGACY_PASSTHROUGH','LEGACY_TABLE_ACL','LEGACY_SINGLE_USER')",
+        "                                                 AS not_uc_ready,",
+        "  (cfg.driver_instance_pool_id IS NOT NULL",
+        "   OR cfg.worker_instance_pool_id IS NOT NULL)   AS uses_instance_pools,",
+        "  cfg.policy_id                                  AS cluster_policy_id,",
+        "",
+        "  -- readiness score: 0 blockers = move first",
+        "  (CASE WHEN COALESCE(size(cfg.init_scripts),0) > 0 THEN 1 ELSE 0 END",
+        "   + CASE WHEN lower(cfg.dbr_version) LIKE '%gpu%' THEN 1 ELSE 0 END",
+        "   + CASE WHEN lower(cfg.dbr_version) LIKE '%ml%'  THEN 1 ELSE 0 END",
+        "   + CASE WHEN cfg.data_security_mode IN",
+        "            ('NONE','LEGACY_PASSTHROUGH','LEGACY_TABLE_ACL','LEGACY_SINGLE_USER')",
+        "          THEN 1 ELSE 0 END",
+        "   + CASE WHEN (cfg.driver_instance_pool_id IS NOT NULL",
+        "                OR cfg.worker_instance_pool_id IS NOT NULL) THEN 1 ELSE 0 END",
+        "  )                                              AS blocker_count",
+        "FROM ap",
+        "LEFT JOIN cfg ON ap.cluster_id = cfg.cluster_id AND ap.workspace_id = cfg.workspace_id",
+        "ORDER BY billed_dbus DESC;",
+        ""
+      ],
+      "parameters": [
+        {
+          "displayName": "workspace_id",
+          "keyword": "workspace_id",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "0"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "pg_overview",
+      "displayName": "Overview",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "f6565330",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_clusters",
+                  "fields": [
+                    {
+                      "name": "clusters",
+                      "expression": "COUNT(`cluster_id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "clusters",
+                  "displayName": "All-purpose clusters"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "All-purpose clusters"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 1,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "a55e9ba8",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_clusters",
+                  "fields": [
+                    {
+                      "name": "billed_dbus_total",
+                      "expression": "SUM(`billed_dbus`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "billed_dbus_total",
+                  "displayName": "Billed DBUs (28d)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Billed DBUs (28d)"
+              }
+            }
+          },
+          "position": {
+            "x": 1,
+            "y": 0,
+            "width": 1,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "1aa2f0f4",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_clusters",
+                  "fields": [
+                    {
+                      "name": "billed_dollars_total",
+                      "expression": "SUM(`billed_list_dollars`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "billed_dollars_total",
+                  "displayName": "Billed $ at list (28d)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Billed $ at list (28d)"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 0,
+            "width": 1,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "e12607e7",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_clusters",
+                  "fields": [
+                    {
+                      "name": "active_hrs_total",
+                      "expression": "SUM(`active_task_hours`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "active_hrs_total",
+                  "displayName": "Active task hours"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Active task hours"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 0,
+            "width": 1,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "edbb4ffd",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_clusters",
+                  "fields": [
+                    {
+                      "name": "runs_total",
+                      "expression": "SUM(`task_runs`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "runs_total",
+                  "displayName": "Task runs"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Task runs"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 0,
+            "width": 1,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "20f02813",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_blockers",
+                  "fields": [
+                    {
+                      "name": "clean_clusters",
+                      "expression": "SUM(CASE WHEN `blocker_count`=0 THEN 1 ELSE 0 END)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "clean_clusters",
+                  "displayName": "Clusters w/ 0 blockers"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Clusters w/ 0 blockers"
+              }
+            }
+          },
+          "position": {
+            "x": 5,
+            "y": 0,
+            "width": 1,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "264c180a",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_clusters",
+                  "fields": [
+                    {
+                      "name": "runtime_generation",
+                      "expression": "`runtime_generation`"
+                    },
+                    {
+                      "name": "billed_dbus_by_gen",
+                      "expression": "SUM(`billed_dbus`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "runtime_generation",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "y-reversed"
+                    }
+                  },
+                  "displayName": "runtime_generation"
+                },
+                "y": {
+                  "fieldName": "billed_dbus_by_gen",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "billed_dbus_by_gen"
+                },
+                "label": {
+                  "show": true
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Billed DBUs by DBR generation (LEGACY/OLD = move first)"
+              },
+              "mark": {
+                "colors": [
+                  "#FF3621",
+                  "#FFAB00",
+                  "#00A972",
+                  "#8BCAE7",
+                  "#919191"
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 3,
+            "width": 3,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "6a859731",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_trigger",
+                  "fields": [
+                    {
+                      "name": "run_type",
+                      "expression": "`run_type`"
+                    },
+                    {
+                      "name": "runs_by_type",
+                      "expression": "SUM(`runs`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "run_type",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "y-reversed"
+                    }
+                  },
+                  "displayName": "run_type"
+                },
+                "y": {
+                  "fieldName": "runs_by_type",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "runs_by_type"
+                },
+                "label": {
+                  "show": true
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Runs by trigger type (ONETIME+SUBMIT_RUN = ADF/API)"
+              },
+              "mark": {
+                "colors": [
+                  "#FF3621",
+                  "#FFAB00",
+                  "#00A972",
+                  "#8BCAE7",
+                  "#919191"
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 3,
+            "width": 3,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "9937514f",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_clusters",
+                  "fields": [
+                    {
+                      "name": "billed_dbus",
+                      "expression": "`billed_dbus`"
+                    },
+                    {
+                      "name": "dbus_per_active_hour",
+                      "expression": "`dbus_per_active_hour`"
+                    },
+                    {
+                      "name": "runtime_generation",
+                      "expression": "`runtime_generation`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "scatter",
+              "encodings": {
+                "x": {
+                  "fieldName": "billed_dbus",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Billed DBUs"
+                },
+                "y": {
+                  "fieldName": "dbus_per_active_hour",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "DBUs per active hour (idle proxy)"
+                },
+                "color": {
+                  "fieldName": "runtime_generation",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Runtime generation"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Migration targets: spend (x) vs idle (y) \u2014 top-right = move first"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 9,
+            "width": 6,
+            "height": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "pg_clusters",
+      "displayName": "Clusters",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "89c465ca",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_clusters",
+                  "fields": [
+                    {
+                      "name": "cluster_id",
+                      "expression": "`cluster_id`"
+                    },
+                    {
+                      "name": "cluster_name",
+                      "expression": "`cluster_name`"
+                    },
+                    {
+                      "name": "dbr_version",
+                      "expression": "`dbr_version`"
+                    },
+                    {
+                      "name": "runtime_generation",
+                      "expression": "`runtime_generation`"
+                    },
+                    {
+                      "name": "worker_node_type",
+                      "expression": "`worker_node_type`"
+                    },
+                    {
+                      "name": "driver_node_type",
+                      "expression": "`driver_node_type`"
+                    },
+                    {
+                      "name": "data_security_mode",
+                      "expression": "`data_security_mode`"
+                    },
+                    {
+                      "name": "auto_termination_minutes",
+                      "expression": "`auto_termination_minutes`"
+                    },
+                    {
+                      "name": "n_init_scripts",
+                      "expression": "`n_init_scripts`"
+                    },
+                    {
+                      "name": "billed_dbus",
+                      "expression": "`billed_dbus`"
+                    },
+                    {
+                      "name": "billed_list_dollars",
+                      "expression": "`billed_list_dollars`"
+                    },
+                    {
+                      "name": "task_runs",
+                      "expression": "`task_runs`"
+                    },
+                    {
+                      "name": "active_task_hours",
+                      "expression": "`active_task_hours`"
+                    },
+                    {
+                      "name": "dbus_per_active_hour",
+                      "expression": "`dbus_per_active_hour`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "cluster_id",
+                    "displayName": "Cluster ID",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "cluster_name",
+                    "displayName": "Cluster name",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "dbr_version",
+                    "displayName": "DBR",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "runtime_generation",
+                    "displayName": "Gen",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "worker_node_type",
+                    "displayName": "Worker VM",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "driver_node_type",
+                    "displayName": "Driver VM",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "data_security_mode",
+                    "displayName": "Security mode",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "auto_termination_minutes",
+                    "displayName": "Auto-term (min)",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "n_init_scripts",
+                    "displayName": "Init scripts",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "billed_dbus",
+                    "displayName": "Billed DBUs",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0.0"
+                  },
+                  {
+                    "fieldName": "billed_list_dollars",
+                    "displayName": "Billed $ (list)",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0"
+                  },
+                  {
+                    "fieldName": "task_runs",
+                    "displayName": "Task runs",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0"
+                  },
+                  {
+                    "fieldName": "active_task_hours",
+                    "displayName": "Active hrs",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0.0"
+                  },
+                  {
+                    "fieldName": "dbus_per_active_hour",
+                    "displayName": "DBUs/active hr",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0.0"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Cluster cost, idle & config \u2014 sorted by billed DBUs"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 10
+          }
+        }
+      ]
+    },
+    {
+      "name": "pg_workloads",
+      "displayName": "Workloads",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "7e925356",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_workloads",
+                  "fields": [
+                    {
+                      "name": "task_key",
+                      "expression": "`task_key`"
+                    },
+                    {
+                      "name": "sample_run_name",
+                      "expression": "`sample_run_name`"
+                    },
+                    {
+                      "name": "adf_or_api_triggered",
+                      "expression": "`adf_or_api_triggered`"
+                    },
+                    {
+                      "name": "cluster_id",
+                      "expression": "`cluster_id`"
+                    },
+                    {
+                      "name": "total_runs",
+                      "expression": "`total_runs`"
+                    },
+                    {
+                      "name": "distinct_job_ids",
+                      "expression": "`distinct_job_ids`"
+                    },
+                    {
+                      "name": "avg_run_duration_s",
+                      "expression": "`avg_run_duration_s`"
+                    },
+                    {
+                      "name": "total_run_hours",
+                      "expression": "`total_run_hours`"
+                    },
+                    {
+                      "name": "total_exec_hours",
+                      "expression": "`total_exec_hours`"
+                    },
+                    {
+                      "name": "succeeded",
+                      "expression": "`succeeded`"
+                    },
+                    {
+                      "name": "not_succeeded",
+                      "expression": "`not_succeeded`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "task_key",
+                    "displayName": "Task key",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "sample_run_name",
+                    "displayName": "Run name / notebook path",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "adf_or_api_triggered",
+                    "displayName": "ADF/API",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "cluster_id",
+                    "displayName": "Cluster",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "total_runs",
+                    "displayName": "Runs",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0"
+                  },
+                  {
+                    "fieldName": "distinct_job_ids",
+                    "displayName": "Distinct job IDs",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0"
+                  },
+                  {
+                    "fieldName": "avg_run_duration_s",
+                    "displayName": "Avg dur (s)",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0.0"
+                  },
+                  {
+                    "fieldName": "total_run_hours",
+                    "displayName": "Total run hrs",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0.00"
+                  },
+                  {
+                    "fieldName": "total_exec_hours",
+                    "displayName": "Total exec hrs",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0.00"
+                  },
+                  {
+                    "fieldName": "succeeded",
+                    "displayName": "Succeeded",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0"
+                  },
+                  {
+                    "fieldName": "not_succeeded",
+                    "displayName": "Failed/other",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Workload inventory \u2014 notebooks & jobs on all-purpose clusters"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 10
+          }
+        }
+      ]
+    },
+    {
+      "name": "pg_blockers",
+      "displayName": "Serverless readiness",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "08ca8304",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_blockers",
+                  "fields": [
+                    {
+                      "name": "cluster_id",
+                      "expression": "`cluster_id`"
+                    },
+                    {
+                      "name": "cluster_name",
+                      "expression": "`cluster_name`"
+                    },
+                    {
+                      "name": "dbr_version",
+                      "expression": "`dbr_version`"
+                    },
+                    {
+                      "name": "billed_dbus",
+                      "expression": "`billed_dbus`"
+                    },
+                    {
+                      "name": "blocker_count",
+                      "expression": "`blocker_count`"
+                    },
+                    {
+                      "name": "has_init_scripts",
+                      "expression": "`has_init_scripts`"
+                    },
+                    {
+                      "name": "gpu_runtime",
+                      "expression": "`gpu_runtime`"
+                    },
+                    {
+                      "name": "ml_runtime",
+                      "expression": "`ml_runtime`"
+                    },
+                    {
+                      "name": "photon_enabled",
+                      "expression": "`photon_enabled`"
+                    },
+                    {
+                      "name": "not_uc_ready",
+                      "expression": "`not_uc_ready`"
+                    },
+                    {
+                      "name": "uses_instance_pools",
+                      "expression": "`uses_instance_pools`"
+                    },
+                    {
+                      "name": "cluster_policy_id",
+                      "expression": "`cluster_policy_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "cluster_id",
+                    "displayName": "Cluster",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "cluster_name",
+                    "displayName": "Name",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "dbr_version",
+                    "displayName": "DBR",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "billed_dbus",
+                    "displayName": "Billed DBUs",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "#,##0.0"
+                  },
+                  {
+                    "fieldName": "blocker_count",
+                    "displayName": "# Blockers",
+                    "useForSearch": false,
+                    "displayAs": "number",
+                    "numberFormat": "0"
+                  },
+                  {
+                    "fieldName": "has_init_scripts",
+                    "displayName": "Init scripts",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "gpu_runtime",
+                    "displayName": "GPU",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "ml_runtime",
+                    "displayName": "ML runtime",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "photon_enabled",
+                    "displayName": "Photon",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "not_uc_ready",
+                    "displayName": "Not UC-ready",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "uses_instance_pools",
+                    "displayName": "Instance pools",
+                    "useForSearch": false
+                  },
+                  {
+                    "fieldName": "cluster_policy_id",
+                    "displayName": "Policy ID",
+                    "useForSearch": false
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Serverless readiness \u2014 blocker_count 0 = migrate first"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 10
+          }
+        }
+      ]
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "widgetHeaderAlignment": "ALIGNMENT_UNSPECIFIED"
+    }
+  }
+}
