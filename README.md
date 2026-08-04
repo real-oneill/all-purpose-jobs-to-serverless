@@ -194,8 +194,13 @@ Databricks workspace (not internal tables): all four queries return populated ro
 JSON imports and publishes via the Lakeview API, and the `:workspace_id` parameter binding works
 end to end.
 
-Table widgets use Lakeview **table spec `version: 2`** with minimal column encodings — `version: 1`
-with extra per-column attributes renders blank.
+Two Lakeview authoring gotchas encoded in the JSON:
+
+- Table widgets use **table spec `version: 2`** with minimal column encodings. `version: 1` with extra
+  per-column attributes (`type`, `displayAs`, `order`, `alignContent`) renders a **blank table**.
+- Scatter points are anonymous unless you add an **`extra` encoding** array (not `tooltip`) listing the
+  identity fields, *and* include those fields in the widget query. The Overview scatter uses this to
+  surface `cluster_id` / `cluster_name` / DBR / runs on hover.
 
 ## License
 
