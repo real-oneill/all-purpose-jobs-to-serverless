@@ -47,9 +47,19 @@ But before migrating you need to know *what's actually running there*, *what tri
 3. **Grants** — you need `SELECT` on those system schemas.
 4. A **SQL warehouse** to run the dashboard.
 
-> `system.billing.usage` is **account-wide**, while `system.compute.clusters` is populated
-> **per workspace**. Every query is therefore scoped by a `:workspace_id` parameter and joins on
-> `workspace_id`. Run it once per workspace you care about.
+> **All of these tables cover every workspace in your account** — they each have a `workspace_id`
+> column, and none are limited to the workspace you happen to be querying from.
+>
+> The difference that matters is **global vs regional scope**
+> ([docs](https://docs.databricks.com/aws/en/admin/system-tables/)):
+> billable usage and pricing are **global** tables (all regions), while `compute` and `lakeflow` are
+> **regional** — they only contain workspaces "deployed within the same cloud region" as the
+> metastore you're querying from. So a multi-region account will see workspaces in
+> `system.billing.usage` that have no matching rows in `system.compute.clusters`.
+>
+> Every query is therefore scoped by a `:workspace_id` parameter and joins on `workspace_id`.
+> Run it once per workspace you care about, from a workspace **in the same region** as the target —
+> otherwise cluster config columns come back NULL.
 
 ---
 
@@ -101,14 +111,17 @@ The four files in [`sql/`](sql/) are standalone. Replace `:workspace_id` with yo
 
 See [`docs/INTERPRETING_RESULTS.md`](docs/INTERPRETING_RESULTS.md) for the full guide. The short version:
 
-**Migrate first** when a cluster has all of:
-- **High `billed_dbus`** — the spend is worth moving.
-- **High `dbus_per_active_hour`** — lots of billed uptime for little actual work = idle waste that
-  serverless eliminates outright.
-- **High share of `ONETIME` + `SUBMIT_RUN`** runs — externally triggered (ADF/Airflow/API), already
-  non-interactive and job-shaped.
-- **`blocker_count = 0`** — nothing needs rework.
-- **`runtime_generation` = LEGACY/OLD** — an EOL runtime is both a reason and an opportunity to move.
+**Quickest wins** — high `billed_dbus`, high `dbus_per_active_hour` (idle waste), `blocker_count = 0`,
+and work arriving as **`CRON` + `JOB_RUN`**. A job definition already exists, so you only change its
+compute to serverless. No orchestrator changes.
+
+**Biggest prize, but more work** — the same cost/idle profile with a high share of
+**`ONETIME` + `SUBMIT_RUN`** (externally triggered: ADF, Airflow, custom API). These usually hold the
+most spend, but they have *no persistent job definition*, so each needs a Lakeflow job created and the
+orchestrator repointed. See the ADF section below.
+
+**Also weigh:** `runtime_generation` = LEGACY/OLD — an EOL runtime is both a support risk and a reason
+to move (you get a current runtime for free).
 
 **Defer / handle specially:** interactive-heavy clusters (few job runs, mostly ad-hoc analysis),
 GPU/ML-runtime clusters, and anything with `not_uc_ready = true`.
@@ -126,6 +139,38 @@ ADF also creates a **new ephemeral `job_id` for every submission**, so its `job_
 (in `03_trigger_mix.sql`) sits at ~1.0 — a reliable fingerprint that distinguishes it from
 scheduled jobs, which reuse a stable `job_id`. Note this pattern also captures other API submitters
 (Airflow, custom REST clients); use `run_name` to tell them apart if needed.
+
+## Migrating ADF-triggered workloads (this is not a drop-in change)
+
+ADF's **Databricks Notebook activity** defines the cluster in the **ADF linked service** — an existing
+all-purpose cluster or a job-cluster spec ADF creates. **It cannot target serverless.** Moving these
+workloads is therefore a two-part change:
+
+1. **Wrap the workload in a Databricks (Lakeflow) job** with serverless as its compute. Today's ADF
+   submit-runs are ephemeral and have no persistent job definition — that's exactly why they mint a new
+   `job_id` per run.
+2. **Repoint the ADF pipeline** from the Notebook activity to the **Azure Databricks Job activity**
+   (`type: "DatabricksJob"`), which takes a **required `jobId`** and runs whatever compute the job
+   defines, including serverless. Choose **Serverless** in the linked service instead of naming a
+   cluster. ([MS Learn](https://learn.microsoft.com/en-us/azure/data-factory/transform-data-databricks-job))
+
+Planning implications:
+
+- **Effort scales with ADF activities, not clusters.** Each activity pointing at an all-purpose cluster
+  needs an edit plus a job to wrap it. At hundreds of activities, this is the dominant cost of the
+  migration — the Databricks-side change is trivial by comparison.
+- **Some orchestration moves into Databricks.** Multi-step notebook chains are an opportunity to
+  collapse into one multi-task Lakeflow job, so ADF calls a single activity. Better long-term, but a
+  deliberate design choice.
+- **Permissions change.** The ADF identity (ideally an MSI registered as a Databricks service
+  principal) needs **Can Manage Run** on the jobs and Unity Catalog grants on the data — Notebook-
+  activity setups often only had *Can Run* on notebooks.
+- **Lighter-weight alternative:** a custom ADF pipeline template can submit a **one-time serverless
+  notebook run** through the Jobs API, avoiding persistent job definitions. Still an ADF change, but no
+  up-front job-building for every notebook.
+
+So sequence `CRON`+`JOB_RUN` clusters first (compute-setting change only), and treat ADF-heavy clusters
+as high-value but genuinely effortful.
 
 ## Known limitations
 

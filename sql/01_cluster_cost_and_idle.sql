@@ -6,9 +6,15 @@
 -- Sources (all customer-owned): system.billing.usage, system.billing.list_prices,
 --                               system.compute.clusters, system.lakeflow.job_task_run_timeline
 --
--- SET :workspace_id BEFORE RUNNING. system.billing.usage is ACCOUNT-WIDE, while
--- system.compute.clusters is populated per-workspace — you MUST join on workspace_id
--- as well as cluster_id or cluster config columns come back NULL.
+-- SET :workspace_id BEFORE RUNNING.
+--
+-- SCOPE: all of these tables cover every workspace in the account (each has workspace_id).
+-- The distinction is GLOBAL vs REGIONAL: billing/pricing are global (all regions), while
+-- compute and lakeflow are regional — they only include workspaces deployed in the SAME
+-- cloud region as the metastore you query from. In a multi-region account you will see
+-- workspaces in billing.usage with no row in compute.clusters, which is why cluster config
+-- columns can come back NULL. Run from a workspace in the same region as your target, and
+-- always join on workspace_id as well as cluster_id (cluster_ids are not globally unique).
 -- =====================================================================================
 
 WITH billed AS (

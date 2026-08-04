@@ -84,7 +84,7 @@ databricks api post /api/2.0/lakeview/dashboards/<dashboard_id>/published \
 
 | Symptom | Cause / fix |
 |---|---|
-| `cluster_name` / `dbr_version` all NULL | `workspace_id` mismatch. `system.billing.usage` is account-wide; `system.compute.clusters` is per-workspace. Set the parameter and keep the `workspace_id` join. |
+| `cluster_name` / `dbr_version` all NULL | The target workspace has billing rows but no `system.compute.clusters` rows. Both tables cover all workspaces in the account, but billing/pricing are **global** (all regions) while `compute`/`lakeflow` are **regional** (same cloud region as your metastore). Query from a workspace in the **same region** as the target, and keep the `workspace_id` join (cluster IDs aren't globally unique). |
 | Empty tables on a page | Confirm the widget uses table spec `version: 2`. `version: 1` with extra column attributes renders blank. |
 | `TABLE_OR_VIEW_NOT_FOUND: system.lakeflow...` | Schema not enabled — see step 1. |
 | `INSUFFICIENT_PERMISSIONS` | Need `SELECT` on the system schema — see step 2. |
