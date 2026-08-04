@@ -23,6 +23,18 @@ WITH ap_clusters AS (   -- restrict to all-purpose clusters in this workspace
     AND usage_metadata.cluster_id IS NOT NULL
 ),
 
+-- readable cluster names (latest config row per cluster). Cluster IDs alone are
+-- unreadable in a report; the name is usually self-documenting.
+cfg AS (
+  SELECT * FROM (
+    SELECT c.cluster_id, c.cluster_name, c.dbr_version,
+           row_number() OVER (PARTITION BY c.workspace_id, c.cluster_id
+                              ORDER BY c.change_time DESC) AS rn
+    FROM system.compute.clusters c
+    WHERE c.workspace_id = :workspace_id
+  ) WHERE rn = 1
+),
+
 runs AS (
   SELECT
     r.job_id,
@@ -59,6 +71,8 @@ SELECT
   any_value(rn.run_name)                         AS sample_run_name,
   rn.adf_or_api_triggered,
   tk.cluster_id,
+  any_value(cfg.cluster_name)                    AS cluster_name,
+  any_value(cfg.dbr_version)                     AS dbr_version,
   COUNT(DISTINCT rn.run_id)                      AS total_runs,
   COUNT(DISTINCT rn.job_id)                      AS distinct_job_ids,
   ROUND(AVG(rn.run_duration_s), 1)               AS avg_run_duration_s,
@@ -69,5 +83,6 @@ SELECT
 FROM runs rn
 JOIN tasks tk       ON rn.run_id = tk.job_run_id
 JOIN ap_clusters ap ON tk.cluster_id = ap.cluster_id      -- all-purpose only
+LEFT JOIN cfg       ON tk.cluster_id = cfg.cluster_id
 GROUP BY tk.task_key, rn.adf_or_api_triggered, tk.cluster_id
 ORDER BY total_exec_hours DESC;
